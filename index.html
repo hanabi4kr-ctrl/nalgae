@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Generative Point Cloud Art</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Courier New', Courier, monospace; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        
+        /* UI Overlay Styles */
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+            pointer-events: none; /* Let clicks pass through to canvas */
+        }
+        
+        .upload-btn {
+            pointer-events: auto;
+            background: rgba(255, 255, 255, 0.1);
+            border: 1px solid rgba(255, 255, 255, 0.4);
+            color: #fff;
+            padding: 10px 20px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.3s ease;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+            backdrop-filter: blur(5px);
+        }
+
+        .upload-btn:hover {
+            background: rgba(255, 255, 255, 0.3);
+            border-color: #fff;
+        }
+
+        #file-input { display: none; }
+        
+        /* Loading Text */
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 24px;
+            display: none;
+            pointer-events: none;
+        }
+    </style>
+    
+    <!-- Import Maps for Three.js and Lil-GUI -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <button class="upload-btn" onclick="document.getElementById('file-input').click()">Upload Image</button>
+        <input type="file" id="file-input" accept="image/*">
+    </div>
+    
+    <div id="loading">GENERATING POINTS...</div>
+    <div id="canvas-container"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // --- Global Variables ---
+        let scene, camera, renderer, controls;
+        let particles, geometry, material;
+        let gui;
+        
+        const settings = {
+            // Motion / Geometry
+            particleSize: 2.0,
+            displacement: 100.0, // Z-axis extrusion based on brightness
+            noiseSpeed: 0.5,
+            noiseFreq: 0.5,
+            noiseAmp: 20.0,
+            
+            // Image Controls
+            distortion: 0.0,
+            size: 2.0, // This is linked to particleSize as requested
+            brightness: 1.0,
+            color: { r: 1, g: 1, b: 1 }, // Tint color
+            
+            // Background
+            bgColor: '#050505'
+        };
+
+        // --- Shader Code (GLSL) ---
+        
+        // Vertex Shader: Handles position, displacement, noise, and distortion
+        const vertexShader = `
+            uniform float uTime;
+            uniform sampler2D uTexture;
+            uniform float uDisplacement;
+            uniform float uNoiseSpeed;
+            uniform float uNoiseFreq;
+            uniform float uNoiseAmp;
+            uniform float uDistortion;
+            uniform float uPointSize;
+            
+            varying vec2 vUv;
+            varying vec3 vColor;
+            varying float vVisible;
+
+            // Simplex Noise Function (Standard GLSL noise)
+            vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+            vec2 mod289(vec2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+            vec3 permute(vec3 x) { return mod289(((x*34.0)+1.0)*x); }
+            float snoise(vec2 v) {
+                const vec4 C = vec4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
+                vec2 i  = floor(v + dot(v, C.yy) );
+                vec2 x0 = v -   i + dot(i, C.xx);
+                vec2 i1;
+                i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+                vec4 x12 = x0.xyxy + C.xxzz;
+                x12.xy -= i1;
+                i = mod289(i);
+                vec3 p = permute( permute( i.y + vec3(0.0, i1.y, 1.0 )) + i.x + vec3(0.0, i1.x, 1.0 ));
+                vec3 m = max(0.5 - vec3(dot(x0,x0), dot(x12.xy,x12.xy), dot(x12.zw,x12.zw)), 0.0);
+                m = m*m ;
+                m = m*m ;
+                vec3 x = 2.0 * fract(p * C.www) - 1.0;
+                vec3 h = abs(x) - 0.5;
+                vec3 ox = floor(x + 0.5);
+                vec3 a0 = x - ox;
+                m *= 1.79284291400159 - 0.85373472095314 * ( a0*a0 + h*h );
+                vec3 g;
+                g.x  = a0.x  * x0.x  + h.x  * x0.y;
+                g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+                return 130.0 * dot(m, g);
+            }
+
+            void main() {
+                vUv = uv;
+                
+                // Sample color from texture
+                vec4 texColor = texture2D(uTexture, uv);
+                vColor = texColor.rgb;
+                
+                // Calculate brightness (luminance)
+                float brightness = dot(vColor, vec3(0.299, 0.587, 0.114));
+                
+                // Basic Position
+                vec3 newPos = position;
+                
+                // 1. Displacement (Z-axis based on brightness)
+                newPos.z += brightness * uDisplacement;
+                
+                // 2. Noise (Organic movement)
+                float noiseVal = snoise(vec2(uv.x * uNoiseFreq * 5.0, uv.y * uNoiseFreq * 5.0 + uTime * uNoiseSpeed));
+                newPos.z += noiseVal * uNoiseAmp;
+                newPos.x += noiseVal * uNoiseAmp * 0.2;
+                
+                // 3. Distortion (Wave/Twist effect based on texture coordinates)
+                float distEffect = sin(uv.y * 10.0 + uTime * 2.0) * uDistortion * 50.0;
+                newPos.x += distEffect;
+
+                vec4 mvPosition = modelViewMatrix * vec4(newPos, 1.0);
+                
+                // Size attenuation (particles smaller when further away)
+                gl_PointSize = uPointSize * (300.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+                
+                // Fade out very dark particles slightly
+                vVisible = brightness > 0.05 ? 1.0 : 0.0; 
+            }
+        `;
+
+        // Fragment Shader: Handles circular shape, color tinting, brightness
+        const fragmentShader = `
+            uniform float uBrightness;
+            uniform vec3 uColorTint;
+            
+            varying vec2 vUv;
+            varying vec3 vColor;
+            varying float vVisible;
+
+            void main() {
+                if (vVisible < 0.5) discard;
+
+                // Create Circular Particle
+                // gl_PointCoord goes from (0,0) to (1,1) within the point
+                vec2 coord = gl_PointCoord - vec2(0.5);
+                if(length(coord) > 0.5) discard;
+                
+                // Apply Color Tint and Brightness
+                vec3 finalColor = vColor * uColorTint * uBrightness;
+                
+                gl_FragColor = vec4(finalColor, 1.0);
+            }
+        `;
+
+        // --- Initialization ---
+        function init() {
+            const container = document.getElementById('canvas-container');
+
+            // Scene
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(settings.bgColor);
+
+            // Camera
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 5000);
+            camera.position.z = 600;
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+
+            // Controls
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            // Initial Placeholder or Empty State
+            createPlaceholder();
+            
+            // GUI
+            initGUI();
+
+            // Event Listeners
+            window.addEventListener('resize', onWindowResize);
+            document.getElementById('file-input').addEventListener('change', handleImageUpload);
+            
+            // Start Loop
+            animate();
+        }
+
+        // --- Create Geometry & Material ---
+        function createPointCloud(texture) {
+            if (particles) {
+                scene.remove(particles);
+                geometry.dispose();
+            }
+
+            // Get image dimensions
+            const imgWidth = texture.image.width;
+            const imgHeight = texture.image.height;
+            
+            // Scale down if image is too massive to maintain performance (Max 400x400 grid = 160k particles)
+            const maxSize = 400;
+            let width = imgWidth;
+            let height = imgHeight;
+            
+            if (width > maxSize || height > maxSize) {
+                const aspect = width / height;
+                if (width > height) {
+                    width = maxSize;
+                    height = Math.round(width / aspect);
+                } else {
+                    height = maxSize;
+                    width = Math.round(height * aspect);
+                }
+            }
+
+            // Create Geometry (One vertex per pixel)
+            geometry = new THREE.PlaneGeometry(width, height, width - 1, height - 1);
+            
+            // Create Shader Material
+            material = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 },
+                    uTexture: { value: texture },
+                    uPointSize: { value: settings.particleSize },
+                    uDisplacement: { value: settings.displacement },
+                    uNoiseSpeed: { value: settings.noiseSpeed },
+                    uNoiseFreq: { value: settings.noiseFreq },
+                    uNoiseAmp: { value: settings.noiseAmp },
+                    uDistortion: { value: settings.distortion },
+                    uBrightness: { value: settings.brightness },
+                    uColorTint: { value: new THREE.Color(settings.color.r, settings.color.g, settings.color.b) }
+                },
+                vertexShader: vertexShader,
+                fragmentShader: fragmentShader,
+                transparent: true,
+                depthTest: true,
+                depthWrite: false, // For nice blending if needed, though we use discard
+                blending: THREE.AdditiveBlending // Glowing look
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+            
+            // Center camera
+            controls.reset();
+        }
+
+        function createPlaceholder() {
+            // Placeholder text or basic noise if no image is loaded yet
+            // For now, we wait for upload.
+        }
+
+        // --- Handle File Upload ---
+        function handleImageUpload(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            document.getElementById('loading').style.display = 'block';
+
+            reader.onload = function(e) {
+                const loader = new THREE.TextureLoader();
+                loader.load(e.target.result, (texture) => {
+                    texture.minFilter = THREE.NearestFilter;
+                    texture.magFilter = THREE.NearestFilter;
+                    createPointCloud(texture);
+                    document.getElementById('loading').style.display = 'none';
+                });
+            };
+            reader.readAsDataURL(file);
+        }
+
+        // --- GUI Setup ---
+        function initGUI() {
+            gui = new GUI({ title: 'Control Panel' });
+            
+            // Group 1: Motion / Geometry Control
+            const motionFolder = gui.addFolder('Motion & Geometry');
+            motionFolder.add(settings, 'particleSize', 0.1, 10.0).name('Particle Size').onChange(updateUniforms);
+            motionFolder.add(settings, 'displacement', 0, 300).name('Displacement').onChange(updateUniforms);
+            motionFolder.add(settings, 'noiseSpeed', 0, 2.0).name('Noise Speed').onChange(updateUniforms);
+            motionFolder.add(settings, 'noiseFreq', 0, 2.0).name('Noise Frequency').onChange(updateUniforms);
+            motionFolder.add(settings, 'noiseAmp', 0, 100).name('Noise Amplitude').onChange(updateUniforms);
+            
+            // Group 2: Image Control
+            const imgFolder = gui.addFolder('Image Control');
+            imgFolder.add(settings, 'distortion', 0, 2.0).name('Distortion').onChange(updateUniforms);
+            imgFolder.add(settings, 'size', 0.1, 10.0).name('Size (Particles)').onChange((val) => {
+                // Sync "Size" control with "Particle Size" as requested
+                settings.particleSize = val;
+                updateUniforms();
+                // Update the other controller display if it exists (GUI sync)
+                motionFolder.controllers.find(c => c.property === 'particleSize').updateDisplay();
+            });
+            imgFolder.add(settings, 'brightness', 0, 5.0).name('Bright').onChange(updateUniforms);
+            imgFolder.addColor(settings, 'color').name('Color Tint').onChange(updateUniforms);
+
+            motionFolder.open();
+            imgFolder.open();
+        }
+
+        function updateUniforms() {
+            if (!material) return;
+            material.uniforms.uPointSize.value = settings.particleSize;
+            material.uniforms.uDisplacement.value = settings.displacement;
+            material.uniforms.uNoiseSpeed.value = settings.noiseSpeed;
+            material.uniforms.uNoiseFreq.value = settings.noiseFreq;
+            material.uniforms.uNoiseAmp.value = settings.noiseAmp;
+            material.uniforms.uDistortion.value = settings.distortion;
+            material.uniforms.uBrightness.value = settings.brightness;
+            material.uniforms.uColorTint.value.setRGB(settings.color.r, settings.color.g, settings.color.b);
+        }
+
+        // --- Window Resize ---
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- Animation Loop ---
+        const clock = new THREE.Clock();
+        
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const elapsedTime = clock.getElapsedTime();
+            
+            if (material) {
+                material.uniforms.uTime.value = elapsedTime;
+            }
+            
+            // Rotate the whole cloud slowly for better 3D preview
+            if (particles) {
+                particles.rotation.y = Math.sin(elapsedTime * 0.1) * 0.1;
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // Start
+        init();
+
+    </script>
+</body>
+</html>
